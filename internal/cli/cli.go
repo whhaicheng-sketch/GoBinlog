@@ -1,0 +1,480 @@
+// Package cli provides command-line interface functionality.
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/whhaicheng-sketch/GoBinlog/internal/analyzer"
+	"github.com/whhaicheng-sketch/GoBinlog/internal/config"
+	"github.com/whhaicheng-sketch/GoBinlog/internal/converter"
+	"github.com/whhaicheng-sketch/GoBinlog/internal/parser"
+)
+
+// ParseFlags parses command-line flags from args.
+func ParseFlags(args []string) (*config.Flags, error) {
+	flags := &config.Flags{}
+
+	// Skip program name
+	if len(args) > 0 {
+		args = args[1:]
+	}
+
+	// Parse flags
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		switch {
+		case arg == "-f" || arg == "--file":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--file requires a path argument")
+			}
+			flags.File = args[i+1]
+			i++
+
+		case arg == "-d" || arg == "--directory":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--directory requires a path argument")
+			}
+			flags.Directory = args[i+1]
+			i++
+
+		case arg == "-r" || arg == "--recursive":
+			flags.Recursive = true
+
+		case arg == "--long-transaction-threshold":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--long-transaction-threshold requires a duration argument")
+			}
+			duration, err := time.ParseDuration(args[i+1])
+			if err != nil {
+				return nil, fmt.Errorf("invalid duration: %w", err)
+			}
+			flags.LongTransactionThreshold = &duration
+			i++
+
+		case arg == "--large-transaction-rows":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--large-transaction-rows requires a number argument")
+			}
+			var rows uint64
+			_, err := fmt.Sscanf(args[i+1], "%d", &rows)
+			if err != nil {
+				return nil, fmt.Errorf("invalid row count: %w", err)
+			}
+			flags.LargeTransactionRows = &rows
+			i++
+
+		case arg == "--large-transaction-size":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--large-transaction-size requires a size argument")
+			}
+			size, err := parseBytes(args[i+1])
+			if err != nil {
+				return nil, fmt.Errorf("invalid size: %w", err)
+			}
+			flags.LargeTransactionSize = &size
+			i++
+
+		case arg == "--output-format":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--output-format requires a format argument")
+			}
+			flags.OutputFormat = args[i+1]
+			i++
+
+		case arg == "-o" || arg == "--output":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--output requires a path argument")
+			}
+			flags.OutputPath = args[i+1]
+			i++
+
+		case arg == "-c" || arg == "--config":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--config requires a path argument")
+			}
+			flags.ConfigPath = args[i+1]
+			i++
+
+		default:
+			// Unknown flag, skip (could be subcommand)
+			// Continue to allow subcommand parsing
+		}
+	}
+
+	return flags, nil
+}
+
+// parseBytes parses a size string (e.g., "10MB", "1GB") to bytes.
+func parseBytes(s string) (uint64, error) {
+	// Simple implementation for common formats
+	var size uint64
+	var multiplier uint64 = 1
+
+	if strings.HasSuffix(strings.ToUpper(s), "B") {
+		s = strings.TrimSuffix(strings.ToUpper(s), "B")
+	}
+
+	if strings.HasSuffix(s, "K") {
+		multiplier = 1024
+		s = strings.TrimSuffix(s, "K")
+	} else if strings.HasSuffix(s, "M") {
+		multiplier = 1024 * 1024
+		s = strings.TrimSuffix(s, "M")
+	} else if strings.HasSuffix(s, "G") {
+		multiplier = 1024 * 1024 * 1024
+		s = strings.TrimSuffix(s, "G")
+	}
+
+	_, err := fmt.Sscanf(s, "%d", &size)
+	if err != nil {
+		return 0, err
+	}
+
+	return size * multiplier, nil
+}
+
+// Command defines a CLI command.
+type Command interface {
+	// Run executes the command with the given arguments.
+	Run(ctx context.Context, args []string) error
+
+	// Name returns the command name.
+	Name() string
+
+	// Description returns a brief description of the command.
+	Description() string
+}
+
+// CLI is the command-line interface.
+type CLI struct {
+	config     *config.Config
+	stdout     io.Writer
+	stderr     io.Writer
+	commands   map[string]Command
+}
+
+// NewCLI creates a new CLI instance.
+func NewCLI(cfg *config.Config, stdout, stderr io.Writer) *CLI {
+	return &CLI{
+		config:   cfg,
+		stdout:   stdout,
+		stderr:   stderr,
+		commands: make(map[string]Command),
+	}
+}
+
+// RegisterCommand registers a command.
+func (c *CLI) RegisterCommand(cmd Command) {
+	c.commands[cmd.Name()] = cmd
+}
+
+// Run executes the CLI with the given arguments.
+func (c *CLI) Run(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		// No command specified, show help
+		return c.showHelp()
+	}
+
+	// Look for the command
+	cmdName := args[1]
+	cmd, ok := c.commands[cmdName]
+	if !ok {
+		return fmt.Errorf("unknown command: %s", cmdName)
+	}
+
+	// Run the command
+	return cmd.Run(ctx, args[2:])
+}
+
+func (c *CLI) showHelp() error {
+	fmt.Fprintf(c.stdout, "GoBinlog - MySQL Binlog Analysis Tool\n\n")
+	fmt.Fprintf(c.stdout, "Usage:\n")
+	fmt.Fprintf(c.stdout, "  gobinlog <command> [flags]\n\n")
+	fmt.Fprintf(c.stdout, "Commands:\n")
+	for name, cmd := range c.commands {
+		desc := cmd.Description()
+		if desc == "" {
+			desc = "No description available"
+		}
+		fmt.Fprintf(c.stdout, "  %-12s %s\n", name, desc)
+	}
+	fmt.Fprintf(c.stdout, "\nFlags:\n")
+	fmt.Fprintf(c.stdout, "  -f, --file <path>           Binlog file to analyze\n")
+	fmt.Fprintf(c.stdout, "  -d, --directory <dir>       Analyze all binlogs in directory\n")
+	fmt.Fprintf(c.stdout, "  -r, --recursive             Scan directories recursively\n")
+	fmt.Fprintf(c.stdout, "  --long-transaction-threshold <duration>  Long transaction threshold\n")
+	fmt.Fprintf(c.stdout, "  --large-transaction-rows <uint>    Large transaction row threshold\n")
+	fmt.Fprintf(c.stdout, "  --large-transaction-size <size>     Large transaction size threshold\n")
+	fmt.Fprintf(c.stdout, "  --output-format <format>      Output format (text|json|markdown)\n")
+	fmt.Fprintf(c.stdout, "  -o, --output <path>           Write output to file\n")
+	fmt.Fprintf(c.stdout, "  -c, --config <path>            Configuration file path\n")
+	return nil
+}
+
+// ConverterFactory is a function that creates a converter for a given format.
+type ConverterFactory func(format converter.Format) (converter.Converter, error)
+
+// NewAnalyzeCommand creates the analyze command.
+func NewAnalyzeCommand(cfg *config.Config, parserImpl parser.Parser, analyzerImpl analyzer.Analyzer, convFactory ConverterFactory) Command {
+	return &analyzeCommand{
+		cfg:            cfg,
+		parser:         parserImpl,
+		analyzer:       analyzerImpl,
+		converterFactory: convFactory,
+		stdout:         os.Stdout,
+		stderr:         os.Stderr,
+	}
+}
+
+// analyzeCommand implements the analyze command.
+type analyzeCommand struct {
+	cfg              *config.Config
+	parser           parser.Parser
+	analyzer         analyzer.Analyzer
+	converterFactory ConverterFactory
+	stdout           io.Writer
+	stderr           io.Writer
+}
+
+func (c *analyzeCommand) Run(ctx context.Context, args []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Parse flags for this command
+	flags, err := ParseFlags(append([]string{"gobinlog", "analyze"}, args...))
+	if err != nil {
+		return fmt.Errorf("failed to parse flags: %w", err)
+	}
+
+	// Merge flags with config
+	cfg := c.cfg.MergeFlags(flags)
+
+	// Determine input source
+	inputPath := cfg.Web.Host // Using a temporary field, need to get file path properly
+	if flags.File != "" {
+		inputPath = flags.File
+	} else if flags.Directory != "" {
+		inputPath = flags.Directory
+	} else {
+		return fmt.Errorf("no input file specified; use -f/--file to specify a binlog file")
+	}
+
+	// Open the binlog file
+	file, err := os.Open(inputPath)
+	if err != nil {
+		return fmt.Errorf("failed to open file %s: %w", inputPath, err)
+	}
+	defer file.Close()
+
+	// Get file info
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to get file info: %w", err)
+	}
+
+	// Parse the binlog file
+	fmt.Fprintf(c.stderr, "Parsing binlog file: %s\n", inputPath)
+
+	events, err := c.parser.Parse(ctx, file)
+	if err != nil {
+		return fmt.Errorf("failed to parse binlog: %w", err)
+	}
+
+	// Parse transactions
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek to start: %w", err)
+	}
+
+	transactions, err := c.parser.ParseTransactions(ctx, file)
+	if err != nil {
+		return fmt.Errorf("failed to parse transactions: %w", err)
+	}
+
+	fmt.Fprintf(c.stderr, "Found %d events, %d transactions\n", len(events), len(transactions))
+
+	// Configure analyzer
+	analyzerCfg := analyzer.Config{
+		LongTransactionThreshold: cfg.Thresholds.LongTransaction,
+		LargeTransactionRows:     cfg.Thresholds.LargeTransactionRows,
+		LargeTransactionSize:     cfg.Thresholds.LargeTransactionSize,
+		SpeedWindowSize:          cfg.Speed.WindowSize,
+		SpeedPeakThreshold:       cfg.Speed.PeakThreshold,
+	}
+
+	// Create analyzer with config
+	implAnalyzer := analyzer.NewAnalyzer(analyzerCfg)
+
+	// Analyze
+	fmt.Fprintf(c.stderr, "Analyzing...\n")
+	result, err := implAnalyzer.Analyze(ctx, events, transactions)
+	if err != nil {
+		return fmt.Errorf("analysis failed: %w", err)
+	}
+
+	// Set file path and size in result
+	result.File.Path = inputPath
+	result.File.Size = uint64(fileInfo.Size())
+
+	// Determine output format
+	outputFormat := converter.FormatText
+	if flags.OutputFormat != "" {
+		outputFormat = converter.Format(flags.OutputFormat)
+	} else if cfg.Output.Format != "" {
+		outputFormat = converter.Format(cfg.Output.Format)
+	}
+
+	// Create converter using factory
+	conv, err := c.converterFactory(outputFormat)
+	if err != nil {
+		return fmt.Errorf("failed to create converter: %w", err)
+	}
+
+	// Convert result
+	output, err := conv.Convert(result)
+	if err != nil {
+		return fmt.Errorf("failed to convert output: %w", err)
+	}
+
+	// Write output
+	if flags.OutputPath != "" {
+		err = os.WriteFile(flags.OutputPath, output, 0644)
+		if err != nil {
+			return fmt.Errorf("failed to write output file: %w", err)
+		}
+		fmt.Fprintf(c.stderr, "Output written to: %s\n", flags.OutputPath)
+	} else {
+		if _, err := c.stdout.Write(output); err != nil {
+			return fmt.Errorf("failed to write output: %w", err)
+		}
+	}
+
+	// Exit with code 2 if there are warnings
+	hasWarnings := len(result.Transactions.LongTransactions) > 0 ||
+		len(result.Transactions.LargeTransactions) > 0
+	if hasWarnings {
+		// Note: we can't actually set exit code from here, the main should handle it
+		fmt.Fprintf(c.stderr, "\nWarning: Issues found in binlog\n")
+	}
+
+	return nil
+}
+
+func (c *analyzeCommand) Name() string {
+	return "analyze"
+}
+
+func (c *analyzeCommand) Description() string {
+	return "Analyze binlog file(s)"
+}
+
+// NewServeCommand creates the serve command.
+func NewServeCommand(cfg *config.Config, analyzerImpl analyzer.Analyzer, webServer interface{}) Command {
+	return &serveCommand{
+		cfg:        cfg,
+		analyzer:   analyzerImpl,
+		webServer:  webServer,
+		stdout:     os.Stdout,
+		stderr:     os.Stderr,
+	}
+}
+
+// serveCommand implements the serve command.
+type serveCommand struct {
+	cfg       *config.Config
+	analyzer  analyzer.Analyzer
+	webServer interface{}
+	stdout    io.Writer
+	stderr    io.Writer
+}
+
+func (c *serveCommand) Run(ctx context.Context, args []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Parse flags
+	flags, err := ParseFlags(append([]string{"gobinlog", "serve"}, args...))
+	if err != nil {
+		return fmt.Errorf("failed to parse flags: %w", err)
+	}
+
+	// Merge flags with config
+	cfg := c.cfg.MergeFlags(flags)
+
+	// Create web server
+	srv := NewWebServer(cfg, c.analyzer)
+
+	// Start server
+	fmt.Fprintf(c.stderr, "Starting GoBinlog web server on %s:%d\n",
+		cfg.Web.Host, cfg.Web.Port)
+
+	return srv.ListenAndServe(ctx)
+}
+
+func (c *serveCommand) Name() string {
+	return "serve"
+}
+
+func (c *serveCommand) Description() string {
+	return "Start web dashboard"
+}
+
+// NewVersionCommand creates the version command.
+func NewVersionCommand(stdout io.Writer) Command {
+	return &versionCommand{stdout: stdout}
+}
+
+// versionCommand implements the version command.
+type versionCommand struct {
+	stdout io.Writer
+}
+
+func (c *versionCommand) Run(ctx context.Context, args []string) error {
+	if c.stdout == nil {
+		c.stdout = os.Stdout
+	}
+	fmt.Fprintf(c.stdout, "GoBinlog version 0.1.0\n")
+	fmt.Fprintf(c.stdout, "Built with Go %s\n", runtime.Version())
+	return nil
+}
+
+func (c *versionCommand) Name() string {
+	return "version"
+}
+
+func (c *versionCommand) Description() string {
+	return "Show version information"
+}
+
+// NewWebServer creates a new web server (wrapper around web.NewServer).
+func NewWebServer(cfg *config.Config, analyzerImpl analyzer.Analyzer) webServerInterface {
+	// Import web package and create server
+	// This is a placeholder that will be replaced with actual web.NewServer call
+	return &webServerAdapter{cfg: cfg, analyzer: analyzerImpl}
+}
+
+// webServerInterface wraps the web server for use in CLI.
+type webServerInterface interface {
+	ListenAndServe(ctx context.Context) error
+}
+
+// webServerAdapter adapts the web package server.
+type webServerAdapter struct {
+	cfg      *config.Config
+	analyzer analyzer.Analyzer
+}
+
+func (a *webServerAdapter) ListenAndServe(ctx context.Context) error {
+	// This would call web.NewServer().ListenAndServe(ctx)
+	// For now, return not implemented as web package needs to be integrated
+	return fmt.Errorf("web server integration not yet complete")
+}
