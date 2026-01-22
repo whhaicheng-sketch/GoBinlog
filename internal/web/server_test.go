@@ -44,7 +44,7 @@ func TestServerStruct(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := NewServer(tt.cfg, nil, nil, nil)
+			srv := NewServer(tt.cfg)
 			if srv == nil {
 				t.Fatal("NewServer() returned nil")
 			}
@@ -74,7 +74,7 @@ func TestNewServer(t *testing.T) {
 		},
 	}
 
-	srv := NewServer(cfg, nil, nil, nil)
+	srv := NewServer(cfg)
 	if srv == nil {
 		t.Error("NewServer() returned nil")
 	}
@@ -114,7 +114,7 @@ func TestListenAndServe(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := NewServer(tt.cfg, nil, nil, nil)
+			srv := NewServer(tt.cfg)
 
 			// Start server in background
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)

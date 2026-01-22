@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/whhaicheng-sketch/GoBinlog/internal/config"
 	"github.com/whhaicheng-sketch/GoBinlog/internal/converter"
 	"github.com/whhaicheng-sketch/GoBinlog/internal/parser"
+	"github.com/whhaicheng-sketch/GoBinlog/internal/web"
 )
 
 // ParseFlags parses command-line flags from args.
@@ -258,71 +261,76 @@ func (c *analyzeCommand) Run(ctx context.Context, args []string) error {
 	cfg := c.cfg.MergeFlags(flags)
 
 	// Determine input source
-	inputPath := cfg.Web.Host // Using a temporary field, need to get file path properly
+	var inputPath string
 	if flags.File != "" {
 		inputPath = flags.File
 	} else if flags.Directory != "" {
 		inputPath = flags.Directory
 	} else {
-		return fmt.Errorf("no input file specified; use -f/--file to specify a binlog file")
+		return fmt.Errorf("no input file specified; use -f/--file to specify a binlog file or -d/--directory for batch processing")
 	}
 
-	// Open the binlog file
-	file, err := os.Open(inputPath)
+	// Check if input is a file or directory
+	info, err := os.Stat(inputPath)
 	if err != nil {
-		return fmt.Errorf("failed to open file %s: %w", inputPath, err)
+		return fmt.Errorf("failed to stat input path: %w", err)
 	}
-	defer file.Close()
 
-	// Get file info
-	fileInfo, err := file.Stat()
+	if info.IsDir() {
+		// Batch processing mode
+		return c.runBatchAnalysis(ctx, cfg, flags, inputPath)
+	}
+
+	// Single file analysis mode
+	return c.analyzeSingleFile(ctx, cfg, flags, inputPath)
+}
+
+// runBatchAnalysis performs batch analysis on a directory of binlog files.
+func (c *analyzeCommand) runBatchAnalysis(ctx context.Context, cfg *config.Config, flags *config.Flags, dirPath string) error {
+	// Find all binlog files
+	binlogFiles, err := c.findBinlogFiles(dirPath, flags.Recursive)
 	if err != nil {
-		return fmt.Errorf("failed to get file info: %w", err)
+		return fmt.Errorf("failed to find binlog files: %w", err)
 	}
 
-	// Parse the binlog file
-	fmt.Fprintf(c.stderr, "Parsing binlog file: %s\n", inputPath)
+	if len(binlogFiles) == 0 {
+		return fmt.Errorf("no binlog files found in %s", dirPath)
+	}
 
-	events, err := c.parser.Parse(ctx, file)
+	fmt.Fprintf(c.stderr, "Found %d binlog file(s) to analyze\n", len(binlogFiles))
+
+	// Analyze each file
+	var results []*analyzer.AnalysisResult
+	var totalWarnings int
+
+	for i, filePath := range binlogFiles {
+		fmt.Fprintf(c.stderr, "\n[%d/%d] Analyzing: %s\n", i+1, len(binlogFiles), filePath)
+
+		result, warnings, err := c.analyzeFile(ctx, cfg, filePath)
+		if err != nil {
+			fmt.Fprintf(c.stderr, "  Error: %v\n", err)
+			continue
+		}
+
+		results = append(results, result)
+		totalWarnings += warnings
+
+		fmt.Fprintf(c.stderr, "  OK: %d events, %d long transactions, %d large transactions\n",
+			result.File.EventCount,
+			len(result.Transactions.LongTransactions),
+			len(result.Transactions.LargeTransactions))
+	}
+
+	// Generate batch report
+	return c.outputBatchReport(cfg, flags, results, totalWarnings)
+}
+
+// analyzeSingleFile analyzes a single binlog file.
+func (c *analyzeCommand) analyzeSingleFile(ctx context.Context, cfg *config.Config, flags *config.Flags, filePath string) error {
+	result, _, err := c.analyzeFile(ctx, cfg, filePath)
 	if err != nil {
-		return fmt.Errorf("failed to parse binlog: %w", err)
+		return err
 	}
-
-	// Parse transactions
-	_, err = file.Seek(0, io.SeekStart)
-	if err != nil {
-		return fmt.Errorf("failed to seek to start: %w", err)
-	}
-
-	transactions, err := c.parser.ParseTransactions(ctx, file)
-	if err != nil {
-		return fmt.Errorf("failed to parse transactions: %w", err)
-	}
-
-	fmt.Fprintf(c.stderr, "Found %d events, %d transactions\n", len(events), len(transactions))
-
-	// Configure analyzer
-	analyzerCfg := analyzer.Config{
-		LongTransactionThreshold: cfg.Thresholds.LongTransaction,
-		LargeTransactionRows:     cfg.Thresholds.LargeTransactionRows,
-		LargeTransactionSize:     cfg.Thresholds.LargeTransactionSize,
-		SpeedWindowSize:          cfg.Speed.WindowSize,
-		SpeedPeakThreshold:       cfg.Speed.PeakThreshold,
-	}
-
-	// Create analyzer with config
-	implAnalyzer := analyzer.NewAnalyzer(analyzerCfg)
-
-	// Analyze
-	fmt.Fprintf(c.stderr, "Analyzing...\n")
-	result, err := implAnalyzer.Analyze(ctx, events, transactions)
-	if err != nil {
-		return fmt.Errorf("analysis failed: %w", err)
-	}
-
-	// Set file path and size in result
-	result.File.Path = inputPath
-	result.File.Size = uint64(fileInfo.Size())
 
 	// Determine output format
 	outputFormat := converter.FormatText
@@ -357,12 +365,193 @@ func (c *analyzeCommand) Run(ctx context.Context, args []string) error {
 		}
 	}
 
-	// Exit with code 2 if there are warnings
+	// Check for warnings
 	hasWarnings := len(result.Transactions.LongTransactions) > 0 ||
 		len(result.Transactions.LargeTransactions) > 0
 	if hasWarnings {
-		// Note: we can't actually set exit code from here, the main should handle it
 		fmt.Fprintf(c.stderr, "\nWarning: Issues found in binlog\n")
+	}
+
+	return nil
+}
+
+// analyzeFile analyzes a single binlog file and returns the result.
+func (c *analyzeCommand) analyzeFile(ctx context.Context, cfg *config.Config, filePath string) (*analyzer.AnalysisResult, int, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get file info: %w", err)
+	}
+
+	// Parse events
+	events, err := c.parser.Parse(ctx, file)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to parse binlog: %w", err)
+	}
+
+	// Parse transactions
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to seek to start: %w", err)
+	}
+
+	transactions, err := c.parser.ParseTransactions(ctx, file)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to parse transactions: %w", err)
+	}
+
+	// Configure analyzer
+	analyzerCfg := analyzer.Config{
+		LongTransactionThreshold: cfg.Thresholds.LongTransaction,
+		LargeTransactionRows:     cfg.Thresholds.LargeTransactionRows,
+		LargeTransactionSize:     cfg.Thresholds.LargeTransactionSize,
+		SpeedWindowSize:          cfg.Speed.WindowSize,
+		SpeedPeakThreshold:       cfg.Speed.PeakThreshold,
+	}
+	implAnalyzer := analyzer.NewAnalyzer(analyzerCfg)
+
+	// Analyze
+	result, err := implAnalyzer.Analyze(ctx, events, transactions)
+	if err != nil {
+		return nil, 0, fmt.Errorf("analysis failed: %w", err)
+	}
+
+	// Set file info
+	result.File.Path = filePath
+	result.File.Size = uint64(fileInfo.Size())
+
+	// Count warnings
+	warningCount := len(result.Transactions.LongTransactions) + len(result.Transactions.LargeTransactions)
+
+	return result, warningCount, nil
+}
+
+// findBinlogFiles finds all binlog files in the given directory.
+func (c *analyzeCommand) findBinlogFiles(dirPath string, recursive bool) ([]string, error) {
+	var files []string
+
+	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// Skip directories if not recursive
+		if info.IsDir() {
+			if path != dirPath && !recursive {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		// Check if file looks like a binlog file
+		// Common patterns: mysql-bin.XXXXXX, binlog.XXXXXX, .000001, etc.
+		fileName := filepath.Base(path)
+		isBinlog := strings.Contains(fileName, "binlog") ||
+			strings.Contains(fileName, ".00000") ||
+			strings.HasSuffix(fileName, ".binlog")
+
+		if isBinlog {
+			files = append(files, path)
+		}
+
+		return nil
+	})
+
+	return files, err
+}
+
+// outputBatchReport generates and outputs a batch analysis report.
+func (c *analyzeCommand) outputBatchReport(cfg *config.Config, flags *config.Flags, results []*analyzer.AnalysisResult, totalWarnings int) error {
+	// Create batch summary
+	batchResult := &analyzer.AnalysisResult{
+		File: analyzer.FileInfo{
+			Path:       "Batch Analysis",
+			EventCount: 0,
+		},
+		Transactions: analyzer.TransactionAnalysis{},
+		Tables:       []analyzer.TableStatistic{},
+		Speed:        analyzer.SpeedAnalysis{},
+		Summary:      analyzer.Summary{},
+	}
+
+	// Aggregate statistics
+	for _, result := range results {
+		batchResult.File.EventCount += result.File.EventCount
+		batchResult.File.Size += result.File.Size
+		batchResult.Transactions.LongTransactions = append(
+			batchResult.Transactions.LongTransactions,
+			result.Transactions.LongTransactions...)
+		batchResult.Transactions.LargeTransactions = append(
+			batchResult.Transactions.LargeTransactions,
+			result.Transactions.LargeTransactions...)
+		batchResult.Tables = append(batchResult.Tables, result.Tables...)
+	}
+
+	// Sort and limit results
+	sort.Slice(batchResult.Transactions.LongTransactions, func(i, j int) bool {
+		return batchResult.Transactions.LongTransactions[i].Duration > batchResult.Transactions.LongTransactions[j].Duration
+	})
+
+	sort.Slice(batchResult.Transactions.LargeTransactions, func(i, j int) bool {
+		return batchResult.Transactions.LargeTransactions[i].Size > batchResult.Transactions.LargeTransactions[j].Size
+	})
+
+	sort.Slice(batchResult.Tables, func(i, j int) bool {
+		return batchResult.Tables[i].TotalSize > batchResult.Tables[j].TotalSize
+	})
+
+	// Limit results to top 100 each
+	if len(batchResult.Transactions.LongTransactions) > 100 {
+		batchResult.Transactions.LongTransactions = batchResult.Transactions.LongTransactions[:100]
+	}
+	if len(batchResult.Transactions.LargeTransactions) > 100 {
+		batchResult.Transactions.LargeTransactions = batchResult.Transactions.LargeTransactions[:100]
+	}
+	if len(batchResult.Tables) > 100 {
+		batchResult.Tables = batchResult.Tables[:100]
+	}
+
+	// Determine output format
+	outputFormat := converter.FormatText
+	if flags.OutputFormat != "" {
+		outputFormat = converter.Format(flags.OutputFormat)
+	} else if cfg.Output.Format != "" {
+		outputFormat = converter.Format(cfg.Output.Format)
+	}
+
+	// Create converter
+	conv, err := c.converterFactory(outputFormat)
+	if err != nil {
+		return fmt.Errorf("failed to create converter: %w", err)
+	}
+
+	// Convert result
+	output, err := conv.Convert(batchResult)
+	if err != nil {
+		return fmt.Errorf("failed to convert output: %w", err)
+	}
+
+	// Write output
+	if flags.OutputPath != "" {
+		err = os.WriteFile(flags.OutputPath, output, 0644)
+		if err != nil {
+			return fmt.Errorf("failed to write output file: %w", err)
+		}
+		fmt.Fprintf(c.stderr, "Output written to: %s\n", flags.OutputPath)
+	} else {
+		if _, err := c.stdout.Write(output); err != nil {
+			return fmt.Errorf("failed to write output: %w", err)
+		}
+	}
+
+	// Report warnings
+	if totalWarnings > 0 {
+		fmt.Fprintf(c.stderr, "\nWarning: Found %d total issues across %d file(s)\n", totalWarnings, len(results))
 	}
 
 	return nil
@@ -377,23 +566,19 @@ func (c *analyzeCommand) Description() string {
 }
 
 // NewServeCommand creates the serve command.
-func NewServeCommand(cfg *config.Config, analyzerImpl analyzer.Analyzer, webServer interface{}) Command {
+func NewServeCommand(cfg *config.Config) Command {
 	return &serveCommand{
-		cfg:        cfg,
-		analyzer:   analyzerImpl,
-		webServer:  webServer,
-		stdout:     os.Stdout,
-		stderr:     os.Stderr,
+		cfg:    cfg,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
 	}
 }
 
 // serveCommand implements the serve command.
 type serveCommand struct {
-	cfg       *config.Config
-	analyzer  analyzer.Analyzer
-	webServer interface{}
-	stdout    io.Writer
-	stderr    io.Writer
+	cfg    *config.Config
+	stdout io.Writer
+	stderr io.Writer
 }
 
 func (c *serveCommand) Run(ctx context.Context, args []string) error {
@@ -401,21 +586,12 @@ func (c *serveCommand) Run(ctx context.Context, args []string) error {
 		ctx = context.Background()
 	}
 
-	// Parse flags
-	flags, err := ParseFlags(append([]string{"gobinlog", "serve"}, args...))
-	if err != nil {
-		return fmt.Errorf("failed to parse flags: %w", err)
-	}
-
-	// Merge flags with config
-	cfg := c.cfg.MergeFlags(flags)
-
 	// Create web server
-	srv := NewWebServer(cfg, c.analyzer)
+	srv := web.NewServer(c.cfg)
 
 	// Start server
 	fmt.Fprintf(c.stderr, "Starting GoBinlog web server on %s:%d\n",
-		cfg.Web.Host, cfg.Web.Port)
+		c.cfg.Web.Host, c.cfg.Web.Port)
 
 	return srv.ListenAndServe(ctx)
 }
@@ -453,28 +629,4 @@ func (c *versionCommand) Name() string {
 
 func (c *versionCommand) Description() string {
 	return "Show version information"
-}
-
-// NewWebServer creates a new web server (wrapper around web.NewServer).
-func NewWebServer(cfg *config.Config, analyzerImpl analyzer.Analyzer) webServerInterface {
-	// Import web package and create server
-	// This is a placeholder that will be replaced with actual web.NewServer call
-	return &webServerAdapter{cfg: cfg, analyzer: analyzerImpl}
-}
-
-// webServerInterface wraps the web server for use in CLI.
-type webServerInterface interface {
-	ListenAndServe(ctx context.Context) error
-}
-
-// webServerAdapter adapts the web package server.
-type webServerAdapter struct {
-	cfg      *config.Config
-	analyzer analyzer.Analyzer
-}
-
-func (a *webServerAdapter) ListenAndServe(ctx context.Context) error {
-	// This would call web.NewServer().ListenAndServe(ctx)
-	// For now, return not implemented as web package needs to be integrated
-	return fmt.Errorf("web server integration not yet complete")
 }

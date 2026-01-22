@@ -3,19 +3,23 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
+	"time"
 
+	"github.com/whhaicheng-sketch/GoBinlog/internal/analyzer"
 	"github.com/whhaicheng-sketch/GoBinlog/internal/config"
+	"github.com/whhaicheng-sketch/GoBinlog/internal/parser"
 )
 
 // Server represents the HTTP server.
 type Server struct {
 	config   *config.Config
-	parser   Parser
-	analyzer Analyzer
-	converter Converter
 	jobs     map[string]*Job
 	jobsMu   sync.RWMutex
 	server   *http.Server
@@ -31,13 +35,10 @@ type Analyzer interface{}
 type Converter interface{}
 
 // NewServer creates a new HTTP server.
-func NewServer(cfg *config.Config, parser Parser, analyzer Analyzer, converter Converter) WebServer {
+func NewServer(cfg *config.Config) WebServer {
 	return &Server{
-		config:   cfg,
-		parser:   parser,
-		analyzer: analyzer,
-		converter: converter,
-		jobs:     make(map[string]*Job),
+		config: cfg,
+		jobs:   make(map[string]*Job),
 	}
 }
 
@@ -97,16 +98,185 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO: Implement file upload and job creation
-	w.WriteHeader(http.StatusNotImplemented)
-	w.Write([]byte(`{"error":"not implemented"}`))
+	// Parse multipart form (max 100MB)
+	err := r.ParseMultipartForm(100 << 20)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to parse form: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	// Get uploaded file
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to get file: %v", err), http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	// Create a temporary file to store uploaded content
+	tmpFile, err := os.CreateTemp("", "gobinlog-*.binlog")
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to create temp file: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer os.Remove(tmpFile.Name())
+	defer tmpFile.Close()
+
+	// Copy uploaded content to temp file
+	_, err = io.Copy(tmpFile, file)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to save file: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Seek back to start for reading
+	_, err = tmpFile.Seek(0, io.SeekStart)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to seek file: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Create job
+	jobID := generateJobID()
+	job := NewJob(jobID)
+
+	// Store job
+	s.jobsMu.Lock()
+	s.jobs[jobID] = job
+	s.jobsMu.Unlock()
+
+	// Run analysis in background
+	go s.analyzeFile(context.Background(), job, tmpFile, header.Filename)
+
+	// Return job ID
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(w).Encode(map[string]string{
+		"id":       jobID,
+		"filename": header.Filename,
+		"status":   "pending",
+	})
 }
 
 // HandleResult handles job result requests.
 func (s *Server) HandleResult(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement job result retrieval
-	w.WriteHeader(http.StatusNotImplemented)
-	w.Write([]byte(`{"error":"not implemented"}`))
+	// Extract job ID from path
+	// Path format: /jobs/{jobID}
+	path := r.URL.Path
+	if !strings.HasPrefix(path, "/jobs/") {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+
+	jobID := strings.TrimPrefix(path, "/jobs/")
+	if jobID == "" {
+		http.Error(w, "Job ID required", http.StatusBadRequest)
+		return
+	}
+
+	// Get job
+	s.jobsMu.RLock()
+	job, exists := s.jobs[jobID]
+	s.jobsMu.RUnlock()
+
+	if !exists {
+		http.Error(w, "Job not found", http.StatusNotFound)
+		return
+	}
+
+	// Return job status and result
+	w.Header().Set("Content-Type", "application/json")
+
+	if job.GetStatus() == JobStatusCompleted && job.Result != nil {
+		// Return full result
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"id":     job.ID,
+			"status": "completed",
+			"result": job.Result,
+		})
+	} else if job.GetStatus() == JobStatusFailed {
+		// Return error
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{
+			"id":     job.ID,
+			"status": "failed",
+			"error":  job.Error,
+		})
+	} else {
+		// Return pending/running status
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]string{
+			"id":     job.ID,
+			"status": string(job.GetStatus()),
+		})
+	}
+}
+
+// analyzeFile performs the actual analysis on the uploaded file.
+func (s *Server) analyzeFile(ctx context.Context, job *Job, file *os.File, filename string) {
+	job.SetStatus(JobStatusRunning)
+
+	// Create parser
+	p := parser.NewParser()
+
+	// Parse events
+	events, err := p.Parse(ctx, file)
+	if err != nil {
+		job.SetError(fmt.Errorf("failed to parse binlog: %w", err))
+		job.SetStatus(JobStatusFailed)
+		return
+	}
+
+	// Parse transactions
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		job.SetError(fmt.Errorf("failed to seek file: %w", err))
+		job.SetStatus(JobStatusFailed)
+		return
+	}
+
+	transactions, err := p.ParseTransactions(ctx, file)
+	if err != nil {
+		job.SetError(fmt.Errorf("failed to parse transactions: %w", err))
+		job.SetStatus(JobStatusFailed)
+		return
+	}
+
+	// Configure analyzer
+	analyzerCfg := analyzer.Config{
+		LongTransactionThreshold: s.config.Thresholds.LongTransaction,
+		LargeTransactionRows:     s.config.Thresholds.LargeTransactionRows,
+		LargeTransactionSize:     s.config.Thresholds.LargeTransactionSize,
+		SpeedWindowSize:          s.config.Speed.WindowSize,
+		SpeedPeakThreshold:       s.config.Speed.PeakThreshold,
+	}
+	a := analyzer.NewAnalyzer(analyzerCfg)
+
+	// Analyze
+	result, err := a.Analyze(ctx, events, transactions)
+	if err != nil {
+		job.SetError(fmt.Errorf("analysis failed: %w", err))
+		job.SetStatus(JobStatusFailed)
+		return
+	}
+
+	// Set file info
+	result.File.Path = filename
+
+	fileInfo, _ := file.Stat()
+	if fileInfo != nil {
+		result.File.Size = uint64(fileInfo.Size())
+	}
+
+	// Store result
+	job.SetResult(result)
+	job.SetStatus(JobStatusCompleted)
+}
+
+// generateJobID generates a unique job ID.
+func generateJobID() string {
+	return fmt.Sprintf("job-%d", time.Now().UnixNano())
 }
 
 // WebServer interface for the web server.

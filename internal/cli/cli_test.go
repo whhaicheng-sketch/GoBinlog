@@ -150,17 +150,7 @@ func TestServeCommand(t *testing.T) {
 		},
 	}
 
-	// Create analyzer
-	analyzerCfg := analyzer.Config{
-		LongTransactionThreshold: cfg.Thresholds.LongTransaction,
-		LargeTransactionRows:     cfg.Thresholds.LargeTransactionRows,
-		LargeTransactionSize:     cfg.Thresholds.LargeTransactionSize,
-		SpeedWindowSize:          cfg.Speed.WindowSize,
-		SpeedPeakThreshold:       cfg.Speed.PeakThreshold,
-	}
-	a := analyzer.NewAnalyzer(analyzerCfg)
-
-	cmd := NewServeCommand(cfg, a, nil)
+	cmd := NewServeCommand(cfg)
 
 	if cmd == nil {
 		t.Error("NewServeCommand() returned nil")

@@ -21,7 +21,7 @@ func main() {
 	}
 
 	// Create web server
-	srv := web.NewServer(cfg, nil, nil, nil)
+	srv := web.NewServer(cfg)
 
 	// Setup context for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())

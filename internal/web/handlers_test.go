@@ -17,7 +17,7 @@ import (
 // TestHandleIndex tests the index handler.
 func TestHandleIndex(t *testing.T) {
 	cfg := &config.Config{}
-	srv := NewServer(cfg, nil, nil, nil).(*Server)
+	srv := NewServer(cfg).(*Server)
 
 	tests := []struct {
 		name       string
@@ -70,7 +70,7 @@ func TestHandleIndex(t *testing.T) {
 // TestHandleHealth tests the health check handler.
 func TestHandleHealth(t *testing.T) {
 	cfg := &config.Config{}
-	srv := NewServer(cfg, nil, nil, nil).(*Server)
+	srv := NewServer(cfg).(*Server)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	w := httptest.NewRecorder()
@@ -90,7 +90,7 @@ func TestHandleHealth(t *testing.T) {
 // TestHandleUpload tests the file upload handler.
 func TestHandleUpload(t *testing.T) {
 	cfg := &config.Config{}
-	srv := NewServer(cfg, nil, nil, nil).(*Server)
+	srv := NewServer(cfg).(*Server)
 
 	tests := []struct {
 		name       string
@@ -109,13 +109,13 @@ func TestHandleUpload(t *testing.T) {
 			method:     http.MethodPost,
 			contentType: "application/octet-stream",
 			body:       []byte("test"),
-			wantStatus: http.StatusNotImplemented,
+			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "POST with multipart",
 			method:     http.MethodPost,
 			contentType: "multipart/form-data",
-			wantStatus: http.StatusNotImplemented,
+			wantStatus: http.StatusBadRequest, // ParseMultipartForm will fail without actual multipart data
 		},
 	}
 
@@ -143,7 +143,7 @@ func TestHandleUpload(t *testing.T) {
 // TestHandleUploadWithFile tests file upload with actual file.
 func TestHandleUploadWithFile(t *testing.T) {
 	cfg := &config.Config{}
-	srv := NewServer(cfg, nil, nil, nil).(*Server)
+	srv := NewServer(cfg).(*Server)
 
 	// Create a temporary file
 	tmpDir := t.TempDir()
@@ -191,7 +191,7 @@ func TestHandleUploadWithFile(t *testing.T) {
 // TestHandleResult tests the job result handler.
 func TestHandleResult(t *testing.T) {
 	cfg := &config.Config{}
-	srv := NewServer(cfg, nil, nil, nil).(*Server)
+	srv := NewServer(cfg).(*Server)
 
 	tests := []struct {
 		name       string
@@ -234,7 +234,7 @@ func TestServerIntegration(t *testing.T) {
 		},
 	}
 
-	srv := NewServer(cfg, nil, nil, nil).(*Server)
+	srv := NewServer(cfg).(*Server)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

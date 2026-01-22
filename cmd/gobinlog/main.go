@@ -53,7 +53,7 @@ func main() {
 
 	// Register commands
 	c.RegisterCommand(cli.NewAnalyzeCommand(cfg, p, a, createConverter))
-	c.RegisterCommand(cli.NewServeCommand(cfg, a, nil))
+	c.RegisterCommand(cli.NewServeCommand(cfg))
 	c.RegisterCommand(cli.NewVersionCommand(os.Stdout))
 
 	// Run CLI
