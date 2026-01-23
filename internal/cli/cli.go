@@ -200,7 +200,7 @@ func (c *CLI) showHelp() error {
 	fmt.Fprintf(c.stdout, "GoBinlog - MySQL Binlog Analysis Tool\n\n")
 	fmt.Fprintf(c.stdout, "Usage:\n")
 	fmt.Fprintf(c.stdout, "  gobinlog <command> [flags]\n\n")
-	fmt.Fprintf(c.stdout, "Commands:\n")
+	fmt.Fprintf(c.stdout, "Available Commands:\n")
 	for name, cmd := range c.commands {
 		desc := cmd.Description()
 		if desc == "" {
@@ -208,16 +208,52 @@ func (c *CLI) showHelp() error {
 		}
 		fmt.Fprintf(c.stdout, "  %-12s %s\n", name, desc)
 	}
-	fmt.Fprintf(c.stdout, "\nFlags:\n")
-	fmt.Fprintf(c.stdout, "  -f, --file <path>           Binlog file to analyze\n")
-	fmt.Fprintf(c.stdout, "  -d, --directory <dir>       Analyze all binlogs in directory\n")
-	fmt.Fprintf(c.stdout, "  -r, --recursive             Scan directories recursively\n")
-	fmt.Fprintf(c.stdout, "  --long-transaction-threshold <duration>  Long transaction threshold\n")
-	fmt.Fprintf(c.stdout, "  --large-transaction-rows <uint>    Large transaction row threshold\n")
-	fmt.Fprintf(c.stdout, "  --large-transaction-size <size>     Large transaction size threshold\n")
-	fmt.Fprintf(c.stdout, "  --output-format <format>      Output format (text|json|markdown)\n")
-	fmt.Fprintf(c.stdout, "  -o, --output <path>           Write output to file\n")
-	fmt.Fprintf(c.stdout, "  -c, --config <path>            Configuration file path\n")
+	fmt.Fprintf(c.stdout, "\nGlobal Flags:\n")
+	fmt.Fprintf(c.stdout, "  -fault-tolerant             Enable fault-tolerant parsing for active/incomplete binlog files\n")
+	fmt.Fprintf(c.stdout, "\nUse \"gobinlog <command> -h\" for more information about a command.\n")
+	return nil
+}
+
+// showAnalyzeHelp shows detailed help for the analyze command
+func showAnalyzeHelp() error {
+	fmt.Fprintln(os.Stdout, "gobinlog analyze - Analyze binlog file(s)")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Usage:")
+	fmt.Fprintln(os.Stdout, "  gobinlog analyze [flags]")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "File Selection (one required):")
+	fmt.Fprintln(os.Stdout, "  -f, --file <path>           Binlog file to analyze")
+	fmt.Fprintln(os.Stdout, "  -d, --directory <dir>       Analyze all binlogs in directory")
+	fmt.Fprintln(os.Stdout, "  -r, --recursive             Scan directories recursively")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Threshold Configuration:")
+	fmt.Fprintln(os.Stdout, "  --long-transaction-threshold <duration>")
+	fmt.Fprintln(os.Stdout, "                              Long transaction threshold (default: 60s)")
+	fmt.Fprintln(os.Stdout, "  --large-transaction-rows <uint>")
+	fmt.Fprintln(os.Stdout, "                              Large transaction row threshold (default: 10000)")
+	fmt.Fprintln(os.Stdout, "  --large-transaction-size <size>")
+	fmt.Fprintln(os.Stdout, "                              Large transaction size threshold (default: 10MB)")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Output Options:")
+	fmt.Fprintln(os.Stdout, "  --output-format <format>   Output format: text, json, markdown (default: text)")
+	fmt.Fprintln(os.Stdout, "  -o, --output <path>        Write output to file")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Examples:")
+	fmt.Fprintln(os.Stdout, "  # Analyze a single binlog file")
+	fmt.Fprintln(os.Stdout, "  gobinlog analyze -f /data/mysql/5.7/binlog.000161")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "  # Output as JSON")
+	fmt.Fprintln(os.Stdout, "  gobinlog analyze -f /data/mysql/5.7/binlog.000161 --output-format json")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "  # Output as Markdown")
+	fmt.Fprintln(os.Stdout, "  gobinlog analyze -f /data/mysql/5.7/binlog.000161 --output-format markdown")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "  # Batch analyze all binlogs in directory")
+	fmt.Fprintln(os.Stdout, "  gobinlog analyze -d /data/mysql/5.7 --recursive")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "  # Save output to file")
+	fmt.Fprintln(os.Stdout, "  gobinlog analyze -f /data/mysql/5.7/binlog.000161 -o report.txt")
+	fmt.Fprintln(os.Stdout)
 	return nil
 }
 
@@ -249,6 +285,13 @@ type analyzeCommand struct {
 func (c *analyzeCommand) Run(ctx context.Context, args []string) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	// Check for help flag
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			return showAnalyzeHelp()
+		}
 	}
 
 	// Parse flags for this command
@@ -377,30 +420,20 @@ func (c *analyzeCommand) analyzeSingleFile(ctx context.Context, cfg *config.Conf
 
 // analyzeFile analyzes a single binlog file and returns the result.
 func (c *analyzeCommand) analyzeFile(ctx context.Context, cfg *config.Config, filePath string) (*analyzer.AnalysisResult, int, error) {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to open file: %w", err)
-	}
-	defer file.Close()
-
-	fileInfo, err := file.Stat()
+	// Get file info for size
+	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get file info: %w", err)
 	}
 
-	// Parse events
-	events, err := c.parser.Parse(ctx, file)
+	// Parse events using ParseFile (supports fault-tolerant parsing)
+	events, err := c.parser.ParseFile(ctx, filePath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to parse binlog: %w", err)
 	}
 
-	// Parse transactions
-	_, err = file.Seek(0, io.SeekStart)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to seek to start: %w", err)
-	}
-
-	transactions, err := c.parser.ParseTransactions(ctx, file)
+	// Parse transactions using ParseFileTransactions (supports fault-tolerant parsing)
+	transactions, err := c.parser.ParseFileTransactions(ctx, filePath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to parse transactions: %w", err)
 	}
@@ -424,6 +457,7 @@ func (c *analyzeCommand) analyzeFile(ctx context.Context, cfg *config.Config, fi
 	// Set file info
 	result.File.Path = filePath
 	result.File.Size = uint64(fileInfo.Size())
+	result.File.ServerVersion = c.parser.GetServerVersion()
 
 	// Count warnings
 	warningCount := len(result.Transactions.LongTransactions) + len(result.Transactions.LargeTransactions)
@@ -586,6 +620,13 @@ func (c *serveCommand) Run(ctx context.Context, args []string) error {
 		ctx = context.Background()
 	}
 
+	// Check for help flag
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			return showServeHelp()
+		}
+	}
+
 	// Create web server
 	srv := web.NewServer(c.cfg)
 
@@ -602,6 +643,43 @@ func (c *serveCommand) Name() string {
 
 func (c *serveCommand) Description() string {
 	return "Start web dashboard"
+}
+
+// showServeHelp shows detailed help for the serve command
+func showServeHelp() error {
+	fmt.Fprintln(os.Stdout, "gobinlog serve - Start web dashboard")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Usage:")
+	fmt.Fprintln(os.Stdout, "  gobinlog serve")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Description:")
+	fmt.Fprintln(os.Stdout, "  Starts the GoBinlog web server for binlog analysis through a web interface.")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "The web server provides:")
+	fmt.Fprintln(os.Stdout, "  - File upload interface for binlog analysis")
+	fmt.Fprintln(os.Stdout, "  - Real-time analysis results display")
+	fmt.Fprintln(os.Stdout, "  - Download reports in multiple formats")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Server Configuration:")
+	fmt.Fprintln(os.Stdout, "  The server listens on 0.0.0.0:9000 by default.")
+	fmt.Fprintln(os.Stdout, "  Configuration can be changed via config file (~/.gobinlog.yaml).")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "API Endpoints:")
+	fmt.Fprintln(os.Stdout, "  GET  /health           Health check")
+	fmt.Fprintln(os.Stdout, "  POST /upload           Upload binlog file for analysis")
+	fmt.Fprintln(os.Stdout, "  GET  /jobs/{id}        Get analysis results by job ID")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "Examples:")
+	fmt.Fprintln(os.Stdout, "  # Start the web server")
+	fmt.Fprintln(os.Stdout, "  gobinlog serve")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "  # Check server health")
+	fmt.Fprintln(os.Stdout, "  curl http://localhost:9000/health")
+	fmt.Fprintln(os.Stdout)
+	fmt.Fprintln(os.Stdout, "  # Upload a binlog file")
+	fmt.Fprintln(os.Stdout, "  curl -F \"file=@/data/mysql/5.7/binlog.000161\" http://localhost:9000/upload")
+	fmt.Fprintln(os.Stdout)
+	return nil
 }
 
 // NewVersionCommand creates the version command.

@@ -61,6 +61,9 @@ func (c *TextConverter) Convert(result *analyzer.AnalysisResult) ([]byte, error)
 	// File Information
 	buf.WriteString(fmt.Sprintf("File: %s\n", result.File.Path))
 	buf.WriteString(fmt.Sprintf("Size: %s\n", formatBytes(result.File.Size)))
+	if result.File.ServerVersion != "" {
+		buf.WriteString(fmt.Sprintf("Version: %s\n", result.File.ServerVersion))
+	}
 	buf.WriteString(fmt.Sprintf("Time Range: %s - %s (%s)\n\n",
 		formatTime(result.File.StartTime),
 		formatTime(result.File.EndTime),
@@ -69,21 +72,27 @@ func (c *TextConverter) Convert(result *analyzer.AnalysisResult) ([]byte, error)
 	// Long Transactions
 	buf.WriteString("1. Long Transactions")
 	if len(result.Transactions.LongTransactions) > 0 {
-		buf.WriteString(fmt.Sprintf(" (Threshold: %s)\n", formatDuration(result.Transactions.LongTransactions[0].Duration)))
+		buf.WriteString(fmt.Sprintf(" (Threshold: %s)\n", formatDuration(result.Transactions.LongTransactionThreshold)))
 		buf.WriteString(fmt.Sprintf("   WARNING: Found %d long transaction(s)\n", len(result.Transactions.LongTransactions)))
-		buf.WriteString("   ┌──────────────┬─────────────┬─────────┬──────────┐\n")
-		buf.WriteString("   │ Start Pos    │ Duration    │ Rows    │ Size     │\n")
-		buf.WriteString("   ├──────────────┼─────────────┼─────────┼──────────┤\n")
+		buf.WriteString("   ┌──────────────┬──────────────┬─────────────┬─────────┬──────────┬────────────────┐\n")
+		buf.WriteString("   │ Start Pos    │ Stop Pos     │ Duration    │ Rows    │ Size     │ Table           │\n")
+		buf.WriteString("   ├──────────────┼──────────────┼─────────────┼─────────┼──────────┼────────────────┤\n")
 		for _, tx := range result.Transactions.LongTransactions {
-			buf.WriteString(fmt.Sprintf("   │ %-12d │ %-11s │ %-7d │ %-8s │\n",
+			tableInfo := ""
+			if tx.TableName != "" {
+				tableInfo = fmt.Sprintf("%s (%s)", tx.TableName, tx.OperationType)
+			}
+			buf.WriteString(fmt.Sprintf("   │ %-12d │ %-12d │ %-11s │ %-7d │ %-8s │ %-14s │\n",
 				tx.BeginPosition,
+				tx.EndPosition,
 				formatDuration(tx.Duration),
 				tx.Rows,
-				formatBytes(tx.Size)))
+				formatBytes(tx.Size),
+				tableInfo))
 		}
-		buf.WriteString("   └──────────────┴─────────────┴─────────┴──────────┘\n\n")
+		buf.WriteString("   └──────────────┴──────────────┴─────────────┴─────────┴──────────┴────────────────┘\n\n")
 	} else {
-		buf.WriteString("   OK: No long transactions found\n\n")
+		buf.WriteString(fmt.Sprintf("   OK: No long transactions found (threshold: %s)\n\n", formatDuration(result.Transactions.LongTransactionThreshold)))
 	}
 
 	// Large Transactions
@@ -95,19 +104,27 @@ func (c *TextConverter) Convert(result *analyzer.AnalysisResult) ([]byte, error)
 		} else {
 			buf.WriteString(fmt.Sprintf("%d large transactions\n", len(result.Transactions.LargeTransactions)))
 		}
-		buf.WriteString("   ┌──────────────┬─────────┬──────────┬────────┐\n")
-		buf.WriteString("   │ Start Pos    │ Rows    │ Size     │ Reason │\n")
-		buf.WriteString("   ├──────────────┼─────────┼──────────┼────────┤\n")
+		buf.WriteString("   ┌──────────────┬──────────────┬─────────┬──────────┬────────┬────────────────┐\n")
+		buf.WriteString("   │ Start Pos    │ Stop Pos     │ Rows    │ Size     │ Reason │ Table           │\n")
+		buf.WriteString("   ├──────────────┼──────────────┼─────────┼──────────┼────────┼────────────────┤\n")
 		for _, tx := range result.Transactions.LargeTransactions {
-			buf.WriteString(fmt.Sprintf("   │ %-12d │ %-7d │ %-8s │ %-6s │\n",
+			tableInfo := ""
+			if tx.TableName != "" {
+				tableInfo = fmt.Sprintf("%s (%s)", tx.TableName, tx.OperationType)
+			}
+			buf.WriteString(fmt.Sprintf("   │ %-12d │ %-12d │ %-7d │ %-8s │ %-6s │ %-14s │\n",
 				tx.BeginPosition,
+				tx.EndPosition,
 				tx.Rows,
 				formatBytes(tx.Size),
-				tx.Reason))
+				tx.Reason,
+				tableInfo))
 		}
-		buf.WriteString("   └──────────────┴─────────┴──────────┴────────┘\n\n")
+		buf.WriteString("   └──────────────┴──────────────┴─────────┴──────────┴────────┴────────────────┘\n\n")
 	} else {
-		buf.WriteString("   OK: No large transactions found\n\n")
+		buf.WriteString(fmt.Sprintf("   OK: No large transactions found (threshold: >%s rows or >%s)\n\n",
+			formatNumber(result.Transactions.LargeTxRowsThreshold),
+			formatBytes(result.Transactions.LargeTxSizeThreshold)))
 	}
 
 	// Per-Table Statistics
@@ -121,7 +138,7 @@ func (c *TextConverter) Convert(result *analyzer.AnalysisResult) ([]byte, error)
 				tbl.Table,
 				formatBytes(tbl.TotalSize),
 				tbl.EventCount,
-				formatNumber(tbl.TotalRows)))
+				formatNumberWithCommas(tbl.TotalRows)))
 		}
 		buf.WriteString("   └─────────────────────┴──────────┴─────────┴──────────┘\n\n")
 	} else {
@@ -133,11 +150,123 @@ func (c *TextConverter) Convert(result *analyzer.AnalysisResult) ([]byte, error)
 	buf.WriteString(fmt.Sprintf("   Overall: %s/s, %.2f events/s\n",
 		formatBytes(int64(result.Speed.Overall.BytesPerSecond)),
 		result.Speed.Overall.EventsPerSecond))
+
+	// Min/Max statistics (if we have segments to calculate from)
+	if result.Speed.Overall.MinBytesPerSec > 0 || result.Speed.Overall.MaxBytesPerSec > 0 {
+		buf.WriteString(fmt.Sprintf("   Min: %s/s, %.2f events/s\n",
+			formatBytes(result.Speed.Overall.MinBytesPerSec),
+			result.Speed.Overall.MinEventsPerSec))
+		buf.WriteString(fmt.Sprintf("   Max: %s/s, %.2f events/s\n",
+			formatBytes(result.Speed.Overall.MaxBytesPerSec),
+			result.Speed.Overall.MaxEventsPerSec))
+	}
+
 	if len(result.Speed.Peaks) > 0 {
 		peak := result.Speed.Peaks[0]
 		buf.WriteString(fmt.Sprintf("   Peak: %s/s at %s\n",
-			formatBytes(int64(peak.BytesPerSecond)),
+			formatBytes(peak.BytesPerSecond),
 			formatTime(peak.Time)))
+	}
+
+	// Time segments table
+	if len(result.Speed.Segments) > 0 {
+		buf.WriteString("   Time Segments:\n")
+
+		// Calculate dynamic column widths
+		timeRangeWidth := 17 // minimum for "HH:MM:SS - HH:MM:SS"
+		durationWidth := len("Duration")
+		totalWidth := len("Total")
+		bytesWidth := len("Bytes/s")
+		eventsWidth := len("Events/s")
+
+		// First pass: find max widths
+		for _, seg := range result.Speed.Segments {
+			timeRange := fmt.Sprintf("%s - %s",
+				seg.StartTime.Format("15:04:05"),
+				seg.EndTime.Format("15:04:05"))
+			if len(timeRange) > timeRangeWidth {
+				timeRangeWidth = len(timeRange)
+			}
+			durationStr := formatDuration(seg.Duration)
+			if len(durationStr) > durationWidth {
+				durationWidth = len(durationStr)
+			}
+			totalStr := formatBytes(seg.TotalBytes)
+			if len(totalStr) > totalWidth {
+				totalWidth = len(totalStr)
+			}
+			bytesStr := formatBytes(seg.BytesPerSecond)
+			if len(bytesStr) > bytesWidth {
+				bytesWidth = len(bytesStr)
+			}
+			eventsStr := fmt.Sprintf("%.1f", seg.EventsPerSecond)
+			if len(eventsStr) > eventsWidth {
+				eventsWidth = len(eventsStr)
+			}
+		}
+
+		// Ensure minimum widths
+		if durationWidth < 8 {
+			durationWidth = 8
+		}
+		if totalWidth < 8 {
+			totalWidth = 8
+		}
+		if bytesWidth < 8 {
+			bytesWidth = 8
+		}
+		if eventsWidth < 9 {
+			eventsWidth = 9
+		}
+
+		// Build table with dynamic widths
+		border := fmt.Sprintf("┌─%s─┬─%s─┬─%s─┬─%s─┬─%s─┐\n",
+			strings.Repeat("─", timeRangeWidth),
+			strings.Repeat("─", durationWidth),
+			strings.Repeat("─", totalWidth),
+			strings.Repeat("─", bytesWidth),
+			strings.Repeat("─", eventsWidth))
+		header := fmt.Sprintf("│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n",
+			timeRangeWidth, "Time Range",
+			durationWidth, "Duration",
+			totalWidth, "Total",
+			bytesWidth, "Bytes/s",
+			eventsWidth, "Events/s")
+		separator := fmt.Sprintf("├─%s─┼─%s─┼─%s─┼─%s─┼─%s─┤\n",
+			strings.Repeat("─", timeRangeWidth),
+			strings.Repeat("─", durationWidth),
+			strings.Repeat("─", totalWidth),
+			strings.Repeat("─", bytesWidth),
+			strings.Repeat("─", eventsWidth))
+		footer := fmt.Sprintf("└─%s─┴─%s─┴─%s─┴─%s─┴─%s─┘\n",
+			strings.Repeat("─", timeRangeWidth),
+			strings.Repeat("─", durationWidth),
+			strings.Repeat("─", totalWidth),
+			strings.Repeat("─", bytesWidth),
+			strings.Repeat("─", eventsWidth))
+
+		buf.WriteString("   " + border)
+		buf.WriteString("   " + header)
+		buf.WriteString("   " + separator)
+
+		for _, seg := range result.Speed.Segments {
+			timeRange := fmt.Sprintf("%s - %s",
+				seg.StartTime.Format("15:04:05"),
+				seg.EndTime.Format("15:04:05"))
+			peakMarker := ""
+			if seg.IsPeak {
+				peakMarker = "*"
+			}
+			row := fmt.Sprintf("│ %-*s │ %-*s │ %-*s │ %-*s │ %-*.1f │%s\n",
+				timeRangeWidth, timeRange,
+				durationWidth, formatDuration(seg.Duration),
+				totalWidth, formatBytes(seg.TotalBytes),
+				bytesWidth, formatBytes(seg.BytesPerSecond),
+				eventsWidth, seg.EventsPerSecond,
+				peakMarker)
+			buf.WriteString("   " + row)
+		}
+		buf.WriteString("   " + footer)
 	}
 	buf.WriteString("\n")
 
@@ -188,6 +317,9 @@ func (c *MarkdownConverter) Convert(result *analyzer.AnalysisResult) ([]byte, er
 	// File Information
 	buf.WriteString(fmt.Sprintf("**File**: %s\n", result.File.Path))
 	buf.WriteString(fmt.Sprintf("**Size**: %s\n", formatBytes(result.File.Size)))
+	if result.File.ServerVersion != "" {
+		buf.WriteString(fmt.Sprintf("**Version**: %s\n", result.File.ServerVersion))
+	}
 	buf.WriteString(fmt.Sprintf("**Time Range**: %s - %s (%s)\n\n",
 		formatTime(result.File.StartTime),
 		formatTime(result.File.EndTime),
@@ -198,17 +330,23 @@ func (c *MarkdownConverter) Convert(result *analyzer.AnalysisResult) ([]byte, er
 	if len(result.Transactions.LongTransactions) > 0 {
 		buf.WriteString(fmt.Sprintf("⚠️ **WARNING**: Found %d long transaction(s)\n\n",
 			len(result.Transactions.LongTransactions)))
-		buf.WriteString("| Start Pos | Duration | Rows | Size |\n")
-		buf.WriteString("|-----------|----------|------|------|\n")
+		buf.WriteString("| Start Pos | Stop Pos | Duration | Rows | Size | Table |\n")
+		buf.WriteString("|-----------|----------|----------|------|------|-------|\n")
 		for _, tx := range result.Transactions.LongTransactions {
-			buf.WriteString(fmt.Sprintf("| %d | %s | %d | %s |\n",
+			tableInfo := ""
+			if tx.TableName != "" {
+				tableInfo = fmt.Sprintf("%s (%s)", tx.TableName, tx.OperationType)
+			}
+			buf.WriteString(fmt.Sprintf("| %d | %d | %s | %d | %s | %s |\n",
 				tx.BeginPosition,
+				tx.EndPosition,
 				formatDuration(tx.Duration),
 				tx.Rows,
-				formatBytes(tx.Size)))
+				formatBytes(tx.Size),
+				tableInfo))
 		}
 	} else {
-		buf.WriteString("✅ OK: No long transactions found\n")
+		buf.WriteString(fmt.Sprintf("✅ OK: No long transactions found (threshold: %s)\n", formatDuration(result.Transactions.LongTransactionThreshold)))
 	}
 	buf.WriteString("\n")
 
@@ -217,17 +355,25 @@ func (c *MarkdownConverter) Convert(result *analyzer.AnalysisResult) ([]byte, er
 	if len(result.Transactions.LargeTransactions) > 0 {
 		buf.WriteString(fmt.Sprintf("⚠️ **WARNING**: Found **%d** large transaction(s)\n\n",
 			len(result.Transactions.LargeTransactions)))
-		buf.WriteString("| Start Pos | Rows | Size | Reason |\n")
-		buf.WriteString("|-----------|------|------|--------|\n")
+		buf.WriteString("| Start Pos | Stop Pos | Rows | Size | Reason | Table |\n")
+		buf.WriteString("|-----------|----------|------|------|--------|-------|\n")
 		for _, tx := range result.Transactions.LargeTransactions {
-			buf.WriteString(fmt.Sprintf("| %d | %s | %s | **%s** |\n",
+			tableInfo := ""
+			if tx.TableName != "" {
+				tableInfo = fmt.Sprintf("%s (%s)", tx.TableName, tx.OperationType)
+			}
+			buf.WriteString(fmt.Sprintf("| %d | %d | %d | %s | **%s** | %s |\n",
 				tx.BeginPosition,
-				formatNumber(tx.Rows),
+				tx.EndPosition,
+				tx.Rows,
 				formatBytes(tx.Size),
-				tx.Reason))
+				tx.Reason,
+				tableInfo))
 		}
 	} else {
-		buf.WriteString("✅ OK: No large transactions found\n")
+		buf.WriteString(fmt.Sprintf("✅ OK: No large transactions found (threshold: >%s rows or >%s)\n",
+			formatNumber(result.Transactions.LargeTxRowsThreshold),
+			formatBytes(result.Transactions.LargeTxSizeThreshold)))
 	}
 	buf.WriteString("\n")
 
@@ -241,7 +387,7 @@ func (c *MarkdownConverter) Convert(result *analyzer.AnalysisResult) ([]byte, er
 				tbl.Table,
 				formatBytes(tbl.TotalSize),
 				tbl.EventCount,
-				formatNumber(tbl.TotalRows)))
+				formatNumberWithCommas(tbl.TotalRows)))
 		}
 	}
 	buf.WriteString("\n")
@@ -249,17 +395,53 @@ func (c *MarkdownConverter) Convert(result *analyzer.AnalysisResult) ([]byte, er
 	// Generation Speed
 	buf.WriteString("## 4. Generation Speed\n\n")
 	buf.WriteString(fmt.Sprintf("- **Overall**: %s/s, %.2f events/s\n",
-		formatBytes(int64(result.Speed.Overall.BytesPerSecond)),
+		formatBytes(result.Speed.Overall.BytesPerSecond),
 		result.Speed.Overall.EventsPerSecond))
+
+	// Min/Max statistics
+	if result.Speed.Overall.MinBytesPerSec > 0 || result.Speed.Overall.MaxBytesPerSec > 0 {
+		buf.WriteString(fmt.Sprintf("- **Min**: %s/s, %.2f events/s\n",
+			formatBytes(result.Speed.Overall.MinBytesPerSec),
+			result.Speed.Overall.MinEventsPerSec))
+		buf.WriteString(fmt.Sprintf("- **Max**: %s/s, %.2f events/s\n",
+			formatBytes(result.Speed.Overall.MaxBytesPerSec),
+			result.Speed.Overall.MaxEventsPerSec))
+	}
+
 	if len(result.Speed.Peaks) > 0 {
 		peak := result.Speed.Peaks[0]
 		buf.WriteString(fmt.Sprintf("- **Peak**: %s/s at %s",
-			formatBytes(int64(peak.BytesPerSecond)),
+			formatBytes(peak.BytesPerSecond),
 			formatTime(peak.Time)))
 		if peak.IsAnomaly {
 			buf.WriteString(" ⚠️ *anomaly*")
 		}
+		buf.WriteString("\n")
 	}
+
+	// Time segments table
+	if len(result.Speed.Segments) > 0 {
+		buf.WriteString("\n### Time Segments\n\n")
+		buf.WriteString("| Time Range | Duration | Total | Bytes/s | Events/s |\n")
+		buf.WriteString("|------------|----------|-------|---------|----------|\n")
+		for _, seg := range result.Speed.Segments {
+			timeRange := fmt.Sprintf("%s - %s",
+				seg.StartTime.Format("15:04:05"),
+				seg.EndTime.Format("15:04:05"))
+			peakMarker := ""
+			if seg.IsPeak {
+				peakMarker = "*"
+			}
+			buf.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %.1f |%s\n",
+				timeRange,
+				formatDuration(seg.Duration),
+				formatBytes(seg.TotalBytes),
+				formatBytes(seg.BytesPerSecond),
+				seg.EventsPerSecond,
+				peakMarker))
+		}
+	}
+
 	buf.WriteString("\n")
 
 	return buf.Bytes(), nil
@@ -297,10 +479,23 @@ func formatBytes(b interface{}) string {
 	case uint64:
 		value = v
 	case float64:
-		// For speed values, format as bytes without units
-		return fmt.Sprintf("%.1f", v)
+		// For speed values (float64), format with B unit
+		if v < 1024 {
+			return fmt.Sprintf("%.1f B", v)
+		}
+		// For larger values, use KB, MB, etc.
+		const unit = 1024
+		if v < unit {
+			return fmt.Sprintf("%.1f B", v)
+		}
+		div, exp := float64(unit), 0
+		for n := v / unit; n >= unit; n /= unit {
+			div *= unit
+			exp++
+		}
+		return fmt.Sprintf("%.1f %cB", v/div, "KMGTPE"[exp])
 	default:
-		return fmt.Sprintf("%v", v)
+		return fmt.Sprintf("%v", b)
 	}
 
 	const unit = 1024
@@ -334,4 +529,17 @@ func formatTime(t interface{}) string {
 
 func formatDuration(d interface{}) string {
 	return fmt.Sprintf("%v", d)
+}
+
+// formatNumberWithCommas formats a number with thousand separators (e.g., 2,700,000)
+func formatNumberWithCommas(n uint64) string {
+	str := fmt.Sprintf("%d", n)
+	var result []rune
+	for i, ch := range str {
+		if i > 0 && (len(str)-i)%3 == 0 {
+			result = append(result, ',')
+		}
+		result = append(result, ch)
+	}
+	return string(result)
 }

@@ -21,33 +21,43 @@ type AnalysisResult struct {
 
 // FileInfo contains basic file information.
 type FileInfo struct {
-	Path       string    // File path
-	Size       uint64    // File size in bytes
-	StartTime  time.Time // First event time
-	EndTime    time.Time // Last event time
-	EventCount uint64    // Total event count
+	Path          string    // File path
+	Size          uint64    // File size in bytes
+	StartTime     time.Time // First event time
+	EndTime       time.Time // Last event time
+	EventCount    uint64    // Total event count
+	ServerVersion string    // MySQL server version
 }
 
 // TransactionAnalysis contains transaction analysis results.
 type TransactionAnalysis struct {
-	LongTransactions  []LongTransaction  // List of long transactions
-	LargeTransactions []LargeTransaction // List of large transactions
+	LongTransactions         []LongTransaction  // List of long transactions
+	LargeTransactions        []LargeTransaction // List of large transactions
+	LongTransactionThreshold time.Duration      // Threshold for long transaction detection
+	LargeTxRowsThreshold     uint64             // Row count threshold for large transaction detection
+	LargeTxSizeThreshold     uint64             // Size threshold for large transaction detection
 }
 
 // LongTransaction contains information about a long transaction.
 type LongTransaction struct {
 	BeginPosition uint64        // Start position
+	EndPosition   uint64        // End position
 	Duration      time.Duration // Duration
 	Rows          uint64        // Affected rows
 	Size          uint64        // Size in bytes
+	TableName     string        // Affected table (e.g., "db.table")
+	OperationType string        // Operation type: "INSERT", "UPDATE", "DELETE"
 }
 
 // LargeTransaction contains information about a large transaction.
 type LargeTransaction struct {
 	BeginPosition uint64  // Start position
+	EndPosition   uint64  // End position
 	Rows          uint64  // Affected rows
 	Size          uint64  // Size in bytes
 	Reason        string  // Reason: "rows", "size", or "both"
+	TableName     string  // Affected table (e.g., "db.table")
+	OperationType string  // Operation type: "INSERT", "UPDATE", "DELETE"
 }
 
 // TableStatistic contains per-table statistics.
@@ -70,14 +80,22 @@ type OverallSpeed struct {
 	BytesPerSecond  float64       // Average bytes/second
 	EventsPerSecond float64       // Average events/second
 	Duration        time.Duration // Total duration
+	MinBytesPerSec  float64       // Minimum bytes/second
+	MaxBytesPerSec  float64       // Maximum bytes/second
+	MinEventsPerSec float64       // Minimum events/second
+	MaxEventsPerSec float64       // Maximum events/second
 }
 
 // SpeedSegment contains speed data for a time segment.
 type SpeedSegment struct {
 	StartTime       time.Time // Segment start time
 	EndTime         time.Time // Segment end time
+	Duration        time.Duration // Segment duration
+	TotalBytes      uint64    // Total bytes in this segment
+	TotalEvents     int       // Total events in this segment
 	BytesPerSecond  float64   // Bytes/second in this segment
 	EventsPerSecond float64   // Events/second in this segment
+	IsPeak          bool      // Whether this segment is a peak
 }
 
 // SpeedPeak contains information about a speed peak.
@@ -166,6 +184,9 @@ func (a *analyzerImpl) Analyze(ctx context.Context, events []parser.Event, trans
 	}
 
 	// Analyze transactions
+	result.Transactions.LongTransactionThreshold = a.cfg.LongTransactionThreshold
+	result.Transactions.LargeTxRowsThreshold = a.cfg.LargeTransactionRows
+	result.Transactions.LargeTxSizeThreshold = a.cfg.LargeTransactionSize
 	result.Transactions.LongTransactions = a.DetectLongTransactions(transactions, a.cfg.LongTransactionThreshold)
 	result.Transactions.LargeTransactions = a.DetectLargeTransactions(transactions, a.cfg.LargeTransactionRows, a.cfg.LargeTransactionSize)
 
@@ -183,6 +204,52 @@ func (a *analyzerImpl) Analyze(ctx context.Context, events []parser.Event, trans
 	return result, nil
 }
 
+// extractTransactionInfo extracts the primary table and operation type from a transaction.
+func (a *analyzerImpl) extractTransactionInfo(tx parser.Transaction) (string, string) {
+	// Map table to count of operations
+	tableOps := make(map[string]int)
+	tableEventTypes := make(map[string]parser.EventType)
+
+	for _, ev := range tx.Events {
+		if ev.Table != "" {
+			tableOps[ev.Table]++
+			// Track the primary row event type for this table
+			if ev.Type == parser.WriteRowsEvent || ev.Type == parser.UpdateRowsEvent || ev.Type == parser.DeleteRowsEvent {
+				tableEventTypes[ev.Table] = ev.Type
+			}
+		}
+	}
+
+	// Find the table with the most operations
+	var primaryTable string
+	var maxOps int
+	for table, ops := range tableOps {
+		if ops > maxOps {
+			maxOps = ops
+			primaryTable = table
+		}
+	}
+
+	if primaryTable == "" {
+		return "", ""
+	}
+
+	// Determine operation type
+	var opType string
+	switch tableEventTypes[primaryTable] {
+	case parser.WriteRowsEvent:
+		opType = "INSERT"
+	case parser.UpdateRowsEvent:
+		opType = "UPDATE"
+	case parser.DeleteRowsEvent:
+		opType = "DELETE"
+	default:
+		opType = "UNKNOWN"
+	}
+
+	return primaryTable, opType
+}
+
 // DetectLongTransactions detects long transactions.
 func (a *analyzerImpl) DetectLongTransactions(transactions []parser.Transaction, threshold time.Duration) []LongTransaction {
 	var longTxs []LongTransaction
@@ -190,11 +257,15 @@ func (a *analyzerImpl) DetectLongTransactions(transactions []parser.Transaction,
 	for _, tx := range transactions {
 		duration := tx.Duration()
 		if duration > threshold {
+			tableName, opType := a.extractTransactionInfo(tx)
 			longTx := LongTransaction{
 				BeginPosition: tx.BeginPosition,
+				EndPosition:   tx.EndPosition,
 				Duration:      duration,
 				Rows:          tx.TotalRows,
 				Size:          tx.TotalSize,
+				TableName:     tableName,
+				OperationType: opType,
 			}
 			longTxs = append(longTxs, longTx)
 		}
@@ -226,11 +297,16 @@ func (a *analyzerImpl) DetectLargeTransactions(transactions []parser.Transaction
 				reason = "size"
 			}
 
+			tableName, opType := a.extractTransactionInfo(tx)
+
 			largeTx := LargeTransaction{
 				BeginPosition: tx.BeginPosition,
+				EndPosition:   tx.EndPosition,
 				Rows:          tx.TotalRows,
 				Size:          tx.TotalSize,
 				Reason:        reason,
+				TableName:     tableName,
+				OperationType: opType,
 			}
 			largeTxs = append(largeTxs, largeTx)
 		}
@@ -293,6 +369,14 @@ func (a *analyzerImpl) AnalyzeSpeed(events []parser.Event, windowSize time.Durat
 	endTime := events[len(events)-1].Timestamp
 	duration := endTime.Sub(startTime)
 
+	// Auto-calculate window size to produce ~20 segments
+	const targetSegments = 20
+	autoWindowSize := duration / targetSegments
+	// Use auto-calculated size if it's reasonable, otherwise use provided
+	if autoWindowSize > 0 {
+		windowSize = autoWindowSize
+	}
+
 	// Calculate overall speed
 	var totalSize uint64
 	for _, ev := range events {
@@ -308,8 +392,41 @@ func (a *analyzerImpl) AnalyzeSpeed(events []parser.Event, windowSize time.Durat
 	// Segment events by time window
 	segments := a.segmentByTimeWindow(events, windowSize)
 
-	// Find peaks
+	// Calculate Min/Max from segments
+	if len(segments) > 0 {
+		overallSpeed.MinBytesPerSec = segments[0].BytesPerSecond
+		overallSpeed.MaxBytesPerSec = segments[0].BytesPerSecond
+		overallSpeed.MinEventsPerSec = segments[0].EventsPerSecond
+		overallSpeed.MaxEventsPerSec = segments[0].EventsPerSecond
+
+		for _, seg := range segments {
+			if seg.BytesPerSecond < overallSpeed.MinBytesPerSec {
+				overallSpeed.MinBytesPerSec = seg.BytesPerSecond
+			}
+			if seg.BytesPerSecond > overallSpeed.MaxBytesPerSec {
+				overallSpeed.MaxBytesPerSec = seg.BytesPerSecond
+			}
+			if seg.EventsPerSecond < overallSpeed.MinEventsPerSec {
+				overallSpeed.MinEventsPerSec = seg.EventsPerSecond
+			}
+			if seg.EventsPerSecond > overallSpeed.MaxEventsPerSec {
+				overallSpeed.MaxEventsPerSec = seg.EventsPerSecond
+			}
+		}
+	}
+
+	// Find peaks and mark segments as peaks
 	peaks := a.findPeaks(segments, peakThreshold)
+
+	// Mark segments that are peaks
+	for i, seg := range segments {
+		for _, peak := range peaks {
+			if seg.StartTime.Equal(peak.Time) {
+				segments[i].IsPeak = true
+				break
+			}
+		}
+	}
 
 	return &SpeedAnalysis{
 		Overall:  overallSpeed,
@@ -324,51 +441,74 @@ func (a *analyzerImpl) segmentByTimeWindow(events []parser.Event, windowSize tim
 		return nil
 	}
 
-	startTime := events[0].Timestamp
+	firstTime := events[0].Timestamp
+	lastTime := events[len(events)-1].Timestamp
 	var segments []SpeedSegment
 
-	// Create segments based on time windows
-	for {
-		endTime := startTime.Add(windowSize)
+	// Track current position in events for O(n+m) complexity
+	eventIdx := 0
 
-		// Find events in this window
+	// Create time-aligned segments (e.g., 00:00:00-00:01:00, 00:01:00-00:02:00, etc.)
+	// Round start time down to nearest minute for cleaner segments
+	startTime := firstTime
+	if !startTime.IsZero() {
+		startTime = startTime.Truncate(windowSize)
+		if startTime.Before(firstTime) {
+			startTime = startTime.Add(windowSize)
+		}
+	}
+
+	// Create segments covering the entire time range
+	for startTime.Before(lastTime) || startTime.Equal(lastTime) {
+		windowEnd := startTime.Add(windowSize)
+
 		var segmentEvents []parser.Event
-		remainingEvents := false
+		var segmentSize uint64
 
-		for _, ev := range events {
+		// Collect events in this window (events are sorted by timestamp)
+		for eventIdx < len(events) {
+			ev := events[eventIdx]
+
+			// Skip events before this window (shouldn't happen after first window)
 			if ev.Timestamp.Before(startTime) {
+				eventIdx++
 				continue
 			}
-			if ev.Timestamp.After(endTime) {
-				remainingEvents = true
+
+			// Collect events in this window
+			if (ev.Timestamp.Equal(startTime) || ev.Timestamp.After(startTime)) &&
+				ev.Timestamp.Before(windowEnd) {
+				segmentEvents = append(segmentEvents, ev)
+				segmentSize += ev.Size
+				eventIdx++
+			} else if ev.Timestamp.After(windowEnd) || ev.Timestamp.Equal(windowEnd) {
+				// Event is at or beyond window end, stop collecting for this window
 				break
 			}
-			segmentEvents = append(segmentEvents, ev)
 		}
 
-		if len(segmentEvents) == 0 {
-			break
+		// Create segment if it has events
+		if len(segmentEvents) > 0 {
+			segmentDuration := windowEnd.Sub(startTime)
+			if segmentDuration > 0 {
+				segments = append(segments, SpeedSegment{
+					StartTime:       startTime,
+					EndTime:         windowEnd,
+					Duration:        segmentDuration,
+					TotalBytes:      segmentSize,
+					TotalEvents:     len(segmentEvents),
+					BytesPerSecond:  float64(segmentSize) / segmentDuration.Seconds(),
+					EventsPerSecond: float64(len(segmentEvents)) / segmentDuration.Seconds(),
+					IsPeak:          false,
+				})
+			}
 		}
-
-		// Calculate segment speed
-		var segmentSize uint64
-		for _, ev := range segmentEvents {
-			segmentSize += ev.Size
-		}
-
-		segment := SpeedSegment{
-			StartTime:       startTime,
-			EndTime:         endTime,
-			BytesPerSecond:  float64(segmentSize) / windowSize.Seconds(),
-			EventsPerSecond: float64(len(segmentEvents)) / windowSize.Seconds(),
-		}
-		segments = append(segments, segment)
 
 		// Move to next window
-		startTime = endTime
+		startTime = windowEnd
 
-		// If we've processed all events, break
-		if !remainingEvents {
+		// Stop if we've passed the last event time
+		if startTime.After(lastTime) {
 			break
 		}
 	}

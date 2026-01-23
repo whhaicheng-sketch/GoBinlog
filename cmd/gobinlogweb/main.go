@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -14,8 +15,20 @@ import (
 )
 
 func main() {
+	// Command-line flags
+	configPath := flag.String("c", "", "Configuration file path")
+	flag.Parse()
+
 	// Load configuration
-	cfg, err := config.LoadDefault()
+	var cfg *config.Config
+	var err error
+
+	if *configPath != "" {
+		cfg, err = config.Load(*configPath)
+	} else {
+		cfg, err = config.LoadDefault()
+	}
+
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}

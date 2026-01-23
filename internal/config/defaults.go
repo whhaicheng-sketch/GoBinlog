@@ -20,7 +20,7 @@ func Defaults() *Config {
 			Color:  true,
 		},
 		Web: WebConfig{
-			Port: 8080,
+			Port: 9000,
 			Host: "0.0.0.0",
 		},
 	}
