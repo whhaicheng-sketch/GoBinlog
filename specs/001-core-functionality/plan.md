@@ -1,6 +1,6 @@
 # GoBinlog 技术实现方案
 
-**版本**: 1.0 | **状态**: 准备实施 | **基于**: specs/001-core-functionality/spec.md v1.0
+**版本**: 2.0 | **状态**: 已完成 | **基于**: specs/001-core-functionality/spec.md v0.2.0
 
 ---
 
@@ -279,11 +279,12 @@ type AnalysisResult struct {
 
 // FileInfo 文件基础信息
 type FileInfo struct {
-    Path       string    // 文件路径
-    Size       uint64    // 文件大小（字节）
-    StartTime  time.Time // 第一个事件时间
-    EndTime    time.Time // 最后一个事件时间
-    EventCount uint64    // 总事件数
+    Path          string    // 文件路径
+    Size          uint64    // 文件大小（字节）
+    StartTime     time.Time // 第一个事件时间
+    EndTime       time.Time // 最后一个事件时间
+    EventCount    uint64    // 总事件数
+    ServerVersion string    // MySQL 服务器版本
 }
 
 // TransactionAnalysis 事务分析结果
@@ -295,17 +296,21 @@ type TransactionAnalysis struct {
 // LongTransaction 长事务信息
 type LongTransaction struct {
     BeginPosition uint64        // 开始位置
+    EndPosition   uint64        // 结束位置 (Stop Pos)
     Duration      time.Duration // 持续时间
     Rows          uint64        // 影响行数
     Size          uint64        // 占用字节数
+    Table         string        // 关联表: database.table (操作类型)
 }
 
 // LargeTransaction 大事务信息
 type LargeTransaction struct {
     BeginPosition uint64  // 开始位置
+    EndPosition   uint64  // 结束位置 (Stop Pos)
     Rows          uint64  // 影响行数
     Size          uint64  // 占用字节数
     Reason        string  // 超标原因: "rows", "size", "both"
+    Table         string  // 关联表: database.table (操作类型)
 }
 
 // TableStatistic 表级统计
@@ -332,10 +337,14 @@ type OverallSpeed struct {
 
 // SpeedSegment 时间分段速度
 type SpeedSegment struct {
-    StartTime       time.Time // 分段开始时间
-    EndTime         time.Time // 分段结束时间
-    BytesPerSecond  float64   // 该段平均字节/秒
-    EventsPerSecond float64   // 该段平均事件/秒
+    StartTime       time.Time     // 分段开始时间
+    EndTime         time.Time     // 分段结束时间
+    Duration        time.Duration // 持续时长
+    TotalBytes      uint64        // 总字节数
+    TotalEvents     int           // 总事件数
+    BytesPerSecond  float64       // 该段平均字节/秒
+    EventsPerSecond float64       // 该段平均事件/秒
+    IsPeak          bool          // 是否为峰值段
 }
 
 // SpeedPeak 速度峰值
@@ -417,6 +426,9 @@ type Parser interface {
     // ParseTransactions 解析 binlog 文件，返回所有完整事务
     // 约束：仅返回在同一文件内开始和结束的事务
     ParseTransactions(ctx context.Context, r io.ReadSeeker) ([]Transaction, error)
+
+    // GetServerVersion 返回 MySQL 服务器版本
+    GetServerVersion() string
 }
 
 // NewParser 创建一个新的 binlog 解析器

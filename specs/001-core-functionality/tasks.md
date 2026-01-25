@@ -1,7 +1,8 @@
 # GoBinlog 任务列表 (Task List)
 
 **生成时间**: 2025-01-21
-**基于**: specs/001-core-functionality/plan.md v1.0
+**更新时间**: 2026-01-24
+**基于**: specs/001-core-functionality/plan.md v2.0
 **宪法遵循**: 测试先行铁律 (constitution.md 第二条)
 
 ---
@@ -331,17 +332,70 @@
 
 ---
 
+## Phase 7: Display Enhancements (v0.2.0 显示增强) ✅
+
+> 目标：增强报告显示功能，包括Stop Pos、Table列、版本信息等
+
+### 7.1 事务表增强
+
+| ID | 任务 | 文件 | 依赖 | 说明 |
+|----|------|------|------|------|
+| 7.1.1 `[I]` | 添加 Stop Pos 列 | `internal/analyzer/analyzer.go` | - | 长事务和大事务显示结束位置 |
+| 7.1.2 `[I]` | 添加 Table 列 | `internal/analyzer/analyzer.go` | - | 显示关联表和操作类型 |
+| 7.1.3 `[I]` | Rows 格式优化 | `internal/converter/converter.go` | - | 使用逗号分隔（如2,676,480） |
+
+### 7.2 版本信息提取
+
+| ID | 任务 | 文件 | 依赖 | 说明 |
+|----|------|------|------|------|
+| 7.2.1 `[I]` | GetServerVersion() | `internal/parser/parser.go` | - | 从FORMAT_DESCRIPTION_EVENT提取版本 |
+| 7.2.2 `[I]` | 添加 ServerVersion 字段 | `internal/analyzer/result.go` | - | FileInfo 包含 MySQL 版本 |
+
+### 7.3 速度分析增强
+
+| ID | 任务 | 文件 | 依赖 | 说明 |
+|----|------|------|------|------|
+| 7.3.1 `[I]` | 自适应窗口 | `internal/analyzer/analyzer.go` | - | 固定约20段聚合 |
+| 7.3.2 `[I]` | 添加 Duration/Total 列 | `internal/converter/converter.go` | - | Time Segments 显示时长和总量 |
+| 7.3.3 `[I]` | 峰值标记 | `internal/analyzer/analyzer.go` | - | 用 `*` 标记最高速段 |
+
+---
+
+## Phase 8: Web Batch Upload (v0.2.0 Web批量上传) ✅
+
+> 目标：实现Web界面批量上传和两阶段上传流程
+
+### 8.1 批量上传功能
+
+| ID | 任务 | 文件 | 依赖 | 说明 |
+|----|------|------|------|------|
+| 8.1.1 `[I]` | 多文件选择 | `internal/web/server.go` | - | input file 添加 multiple 属性 |
+| 8.1.2 `[I]` | 文件队列管理 | `internal/web/server.go` | - | FileQueueItem 结构体 |
+| 8.1.3 `[I]` | 上传进度显示 | `internal/web/server.go` | - | XMLHttpRequest 进度回调 |
+
+### 8.2 两阶段上传流程
+
+| ID | 任务 | 文件 | 依赖 | 说明 |
+|----|------|------|------|------|
+| 8.2.1 `[I]` | Upload All 阶段 | `internal/web/server.go` | → 8.1.2 | 逐个上传文件 |
+| 8.2.2 `[I]` | Analyze All 阶段 | `internal/web/server.go` | → 8.2.1 | 逐个分析文件 |
+| 8.2.3 `[I]` | 按钮状态切换 | `internal/web/server.go` | → 8.2.2 | Upload All ↔ Analyze All |
+
+---
+
 ## 任务统计
 
-| Phase | 任务总数 | 测试任务 | 实现任务 | 重构任务 |
-|-------|----------|----------|----------|----------|
-| Phase 1: Foundation | 14 | 8 | 6 | 0 |
-| Phase 2: Parser Layer | 15 | 8 | 6 | 1 |
-| Phase 3: Analyzer Layer | 28 | 17 | 10 | 1 |
-| Phase 4: Converter Layer | 14 | 8 | 5 | 1 |
-| Phase 5: CLI Assembly | 20 | 11 | 9 | 0 |
-| Phase 6: Web Dashboard | 16 | 8 | 8 | 0 |
-| **总计** | **107** | **60** | **44** | **3** |
+| Phase | 任务总数 | 测试任务 | 实现任务 | 重构任务 | 状态 |
+|-------|----------|----------|----------|----------|------|
+| Phase 1: Foundation | 14 | 8 | 6 | 0 | ✅ 完成 |
+| Phase 2: Parser Layer | 15 | 8 | 6 | 1 | ✅ 完成 |
+| Phase 3: Analyzer Layer | 28 | 17 | 10 | 1 | ✅ 完成 |
+| Phase 4: Converter Layer | 14 | 8 | 5 | 1 | ✅ 完成 |
+| Phase 5: CLI Assembly | 20 | 11 | 9 | 0 | ✅ 完成 |
+| Phase 6: Web Dashboard | 16 | 8 | 8 | 0 | ✅ 完成 |
+| Phase 7: Display Enhancements (v0.2.0) | 9 | 0 | 9 | 0 | ✅ 完成 |
+| Phase 8: Web Batch Upload (v0.2.0) | 6 | 0 | 6 | 0 | ✅ 完成 |
+| **总计** | **122** | **60** | **59** | **3** | **100%** |
 
 ---
 

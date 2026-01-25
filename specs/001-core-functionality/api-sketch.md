@@ -83,6 +83,9 @@ type Parser interface {
     // ParseTransactions 解析 binlog 文件，返回所有完整事务
     // 仅返回在同一文件内开始和结束的事务
     ParseTransactions(ctx context.Context, r io.ReadSeeker) ([]Transaction, error)
+
+    // GetServerVersion 返回 MySQL 服务器版本
+    GetServerVersion() string
 }
 
 // NewParser 创建一个新的解析器
@@ -106,11 +109,12 @@ type AnalysisResult struct {
 
 // FileInfo 文件基础信息
 type FileInfo struct {
-    Path       string
-    Size       uint64
-    StartTime  time.Time
-    EndTime    time.Time
-    EventCount uint64
+    Path          string    // 文件路径
+    Size          uint64    // 文件大小（字节）
+    StartTime     time.Time // 第一个事件时间
+    EndTime       time.Time // 最后一个事件时间
+    EventCount    uint64    // 总事件数
+    ServerVersion string    // MySQL 服务器版本
 }
 
 // TransactionAnalysis 事务分析结果
@@ -121,18 +125,22 @@ type TransactionAnalysis struct {
 
 // LongTransaction 长事务信息
 type LongTransaction struct {
-    BeginPosition uint64
-    Duration      time.Duration
-    Rows          uint64
-    Size          uint64
+    BeginPosition uint64        // 开始位置
+    EndPosition   uint64        // 结束位置 (Stop Pos)
+    Duration      time.Duration // 持续时间
+    Rows          uint64        // 影响行数
+    Size          uint64        // 占用字节数
+    Table         string        // 关联表: database.table (操作类型)
 }
 
 // LargeTransaction 大事务信息
 type LargeTransaction struct {
-    BeginPosition uint64
-    Rows          uint64
-    Size          uint64
-    Reason        string // "rows" 或 "size" 或 "both"
+    BeginPosition uint64  // 开始位置
+    EndPosition   uint64  // 结束位置 (Stop Pos)
+    Rows          uint64  // 影响行数
+    Size          uint64  // 占用字节数
+    Reason        string  // "rows" 或 "size" 或 "both"
+    Table         string  // 关联表: database.table (操作类型)
 }
 
 // TableStatistic 表级统计
@@ -159,10 +167,14 @@ type OverallSpeed struct {
 
 // SpeedSegment 时间分段速度
 type SpeedSegment struct {
-    StartTime       time.Time
-    EndTime         time.Time
-    BytesPerSecond  float64
-    EventsPerSecond float64
+    StartTime       time.Time     // 分段开始时间
+    EndTime         time.Time     // 分段结束时间
+    Duration        time.Duration // 持续时长
+    TotalBytes      uint64        // 总字节数
+    TotalEvents     int           // 总事件数
+    BytesPerSecond  float64       // 该段平均字节/秒
+    EventsPerSecond float64       // 该段平均事件/秒
+    IsPeak          bool          // 是否为峰值段
 }
 
 // SpeedPeak 速度峰值
@@ -358,7 +370,7 @@ func ParseFlags(args []string) (*Flags, error)
 
 ### 2.6 `internal/web/` - Web 服务层
 
-**职责**：提供 HTTP 接口和文件上传处理。
+**职责**：提供 HTTP 接口和文件上传处理。支持批量上传和两阶段上传流程。
 
 **核心类型**：
 ```go
@@ -384,6 +396,8 @@ type JobStatus string
 
 const (
     StatusPending   JobStatus = "pending"
+    StatusUploading JobStatus = "uploading"
+    StatusUploaded  JobStatus = "uploaded"
     StatusRunning   JobStatus = "running"
     StatusCompleted JobStatus = "completed"
     StatusFailed    JobStatus = "failed"
@@ -399,19 +413,33 @@ type Job struct {
     CreatedAt time.Time
     UpdatedAt time.Time
 }
+
+// FileQueueItem 文件队列项
+type FileQueueItem struct {
+    ID       string    // 唯一标识
+    File     *File     // 文件对象
+    Status   JobStatus // 上传状态
+    Progress int       // 上传进度百分比
+    Error    string    // 错误信息
+}
 ```
 
 **HTTP 处理器签名**：
 ```go
-// HandleUpload 处理文件上传
+// HandleUpload 处理文件上传（单文件或批量）
 func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request)
 
 // HandleResult 获取分析结果
 func (s *Server) HandleResult(w http.ResponseWriter, r *http.Request)
 
-// HandleIndex 首页
+// HandleIndex 首页（带批量上传界面）
 func (s *Server) HandleIndex(w http.ResponseWriter, r *http.Request)
 ```
+
+**两阶段上传流程**：
+1. **阶段1 - Upload All**: 用户选择多个文件，点击"Upload All"上传所有文件到服务器
+2. **阶段2 - Analyze All**: 上传完成后，按钮变为"Analyze All"，点击后开始分析所有文件
+3. **文件队列管理**: 使用 FileQueueItem 跟踪每个文件的状态（pending → uploading → uploaded → analyzing → completed/failed）
 
 ## 3. 包依赖关系
 
