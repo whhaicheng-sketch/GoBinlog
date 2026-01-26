@@ -6,7 +6,7 @@
 
 [![Go Version](https://img.shields.io/badge/Go-%3E%3D1.21-blue)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.0-orange)](https://github.com/yourusername/GoBinlog)
+[![Version](https://img.shields.io/badge/version-0.2.0-orange)](https://github.com/whhaicheng-sketch/GoBinlog)
 
 </div>
 
@@ -45,7 +45,7 @@ GoBinlog is a powerful MySQL binlog analysis tool written in Go. It helps databa
 ### 从源码构建 / Build from Source
 
 ```bash
-git clone https://github.com/yourusername/GoBinlog.git
+git clone https://github.com/whhaicheng-sketch/GoBinlog.git
 cd GoBinlog
 make build
 ```
@@ -244,7 +244,7 @@ GoBinlog/
 make test
 
 # 运行测试并生成覆盖率报告 / Run tests with coverage
-make test-cover
+make test-coverage
 
 # 运行特定包的测试 / Run specific package tests
 go test ./internal/analyzer/
@@ -296,7 +296,7 @@ make lint
 - [完整规格说明 / Full Specification](./spec.md)
 - [测试用例 / Test Cases](./docs/test_cases.md)
 - [开发计划 / Development Plan](./specs/001-core-functionality/plan.md)
-- [问题追踪 / Issue Tracker](https://github.com/yourusername/GoBinlog/issues)
+- [问题追踪 / Issue Tracker](https://github.com/whhaicheng-sketch/GoBinlog/issues)
 
 ---
 
